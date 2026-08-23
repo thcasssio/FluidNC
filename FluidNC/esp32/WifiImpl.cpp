@@ -8,6 +8,7 @@
 #    include "../src/Logging.h"
 #    include "Driver/Console.h"
 #    include "../src/Main.h"
+#    include "../src/State.h"
 
 #    include <WiFi.h>
 #    include <esp_wifi.h>
@@ -86,6 +87,16 @@ namespace WebUI {
     }
 
     class Esp32WifiImpl : public WifiImpl {
+        static constexpr uint32_t MeshHunterReconnectDelayMs = 10000;
+        static constexpr uint32_t MeshHunterRetryIntervalMs  = 15000;
+
+        int32_t     _meshHunterChannel           = 0;
+        int         _meshHunterMinSecurity       = WIFI_AUTH_WPA2_PSK;
+        uint32_t    _meshHunterDisconnectedSince = 0;
+        uint32_t    _meshHunterLastRetry         = 0;
+        std::string _meshHunterSsid;
+        std::string _meshHunterPassword;
+
     public:
         const enum_opt_t* staSecurityOptions() const override { return &esp32StaSecurityOptions; }
         int               staSecurityDefault() const override { return WIFI_AUTH_WPA2_PSK; }
@@ -306,6 +317,7 @@ namespace WebUI {
 
         void prepareStartSta(int staMinSecurity, bool fastScan, const char* apCountry) override {
             (void)apCountry;
+            _meshHunterMinSecurity = staMinSecurity;
             WiFi.enableAP(false);
             WiFi.setMinSecurity(static_cast<wifi_auth_mode_t>(staMinSecurity));
             WiFi.setScanMethod(fastScan ? WIFI_FAST_SCAN : WIFI_ALL_CHANNEL_SCAN);
@@ -313,15 +325,71 @@ namespace WebUI {
         }
 
         bool getStaBssidForSecurity(const char* ssid, int staMinSecurity, uint8_t outBssid[6], bool& useBssid) override {
-            (void)ssid;
-            (void)staMinSecurity;
-            (void)outBssid;
+            _meshHunterChannel = 0;
             useBssid = false;
+            if (ssid == nullptr || ssid[0] == '\0') {
+                return false;
+            }
+
+            // FluidNC normally lets the ESP32 select an AP by SSID.  In a
+            // mesh/repeater installation that can bind the CNC to a distant
+            // BSSID even when a stronger AP advertises the same SSID.  Scan
+            // once during STA startup and lock the association to the
+            // strongest BSSID that also meets the configured security floor.
+            // This runs before the motion task starts; no background scan is
+            // kept alive while a CNC job is executing.
+            log_info("MESH HUNTER: scanning SSID " << ssid);
+            WiFi.scanDelete();
+            const int32_t networkCount = WiFi.scanNetworks(false, false);
+            if (networkCount < 0) {
+                log_warn("MESH HUNTER: scan failed; using normal SSID association");
+                return true;
+            }
+
+            int32_t bestIndex = -1;
+            int32_t bestRssi  = -1000;
+            int32_t matches   = 0;
+            for (int32_t index = 0; index < networkCount; ++index) {
+                if (WiFi.SSID(index) != ssid) {
+                    continue;
+                }
+                const int authMode = static_cast<int>(WiFi.encryptionType(index));
+                if (authMode < staMinSecurity) {
+                    continue;
+                }
+                ++matches;
+                const int32_t rssi = WiFi.RSSI(index);
+                if (bestIndex < 0 || rssi > bestRssi) {
+                    bestIndex = index;
+                    bestRssi  = rssi;
+                }
+            }
+
+            if (bestIndex < 0) {
+                WiFi.scanDelete();
+                log_error("MESH HUNTER: no AP found for SSID " << ssid << " meeting minimum security requirement");
+                return false;
+            }
+
+            _meshHunterChannel = WiFi.channel(bestIndex);
+            memcpy(outBssid, WiFi.BSSID(bestIndex), 6);
+            useBssid = matches > 1;
+            if (useBssid) {
+                log_info("MESH HUNTER: selected " << WiFi.BSSIDstr(bestIndex).c_str() << " channel " << _meshHunterChannel << " RSSI "
+                                                    << bestRssi << " dBm from " << matches << " matching APs");
+            } else {
+                log_info("MESH HUNTER: one matching AP at " << bestRssi << " dBm; using normal SSID association");
+            }
+            WiFi.scanDelete();
             return true;
         }
 
         bool beginSta(const char* ssid, const char* password, const uint8_t* bssid) override {
-            (void)bssid;
+            _meshHunterSsid     = ssid ? ssid : "";
+            _meshHunterPassword = password ? password : "";
+            if (bssid != nullptr && _meshHunterChannel > 0) {
+                return WiFi.begin(ssid, password, _meshHunterChannel, bssid);
+            }
             return WiFi.begin(ssid, password);
         }
 
@@ -400,6 +468,51 @@ namespace WebUI {
                 if (WiFi.scanComplete() >= 0) {
                     WiFi.enableSTA(false);
                 }
+            }
+
+            if (WiFi.getMode() != WIFI_STA || _meshHunterSsid.empty()) {
+                _meshHunterDisconnectedSince = 0;
+                return;
+            }
+            if (WiFi.status() == WL_CONNECTED) {
+                _meshHunterDisconnectedSince = 0;
+                return;
+            }
+
+            const uint32_t now = millis();
+            if (_meshHunterDisconnectedSince == 0) {
+                _meshHunterDisconnectedSince = now;
+                return;
+            }
+            if (now - _meshHunterDisconnectedSince < MeshHunterReconnectDelayMs ||
+                now - _meshHunterLastRetry < MeshHunterRetryIntervalMs) {
+                return;
+            }
+
+            // A synchronous scan can briefly occupy the Wi-Fi/CPU stack, so
+            // never run it during a cycle, jog, homing move, feed hold or
+            // safety-door sequence.  Idle and Alarm are stationary and safe
+            // places to recover connectivity after an AP reboot/channel hop.
+            if (!(state_is(State::Idle) || state_is(State::Alarm) || state_is(State::ConfigAlarm))) {
+                return;
+            }
+
+            _meshHunterLastRetry = now;
+            log_info("MESH HUNTER: connection lost while stationary; rescanning");
+            WiFi.disconnect(false, false);
+            delay_ms(50);
+
+            uint8_t selectedBssid[6];
+            bool    useBssid = false;
+            if (!getStaBssidForSecurity(_meshHunterSsid.c_str(), _meshHunterMinSecurity, selectedBssid, useBssid)) {
+                return;
+            }
+
+            const char* password = _meshHunterPassword.empty() ? nullptr : _meshHunterPassword.c_str();
+            if (useBssid && _meshHunterChannel > 0) {
+                WiFi.begin(_meshHunterSsid.c_str(), password, _meshHunterChannel, selectedBssid);
+            } else {
+                WiFi.begin(_meshHunterSsid.c_str(), password);
             }
         }
     };
