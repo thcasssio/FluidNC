@@ -13,7 +13,13 @@
 #include <soc/sdmmc_struct.h>
 #include <sdmmc_cmd.h>
 #include <driver/sdspi_host.h>
+#include <driver/spi_common.h>
 #include <esp_error.hpp>
+
+#ifdef FLUIDNC_DLC32_ARDUINO_SD_BACKEND
+#    include <SPI.h>
+#    include <sd_diskio.h>
+#endif
 
 #include "Driver/sdspi.h"
 #include "Config.h"
@@ -63,6 +69,84 @@ fail:
     ff_diskio_unregister(pdrv);
     return err;
 }
+
+#ifdef FLUIDNC_DLC32_ARDUINO_SD_BACKEND
+
+namespace {
+    constexpr pinnum_t Dlc32SckPin  = 14;
+    constexpr pinnum_t Dlc32MisoPin = 12;
+    constexpr pinnum_t Dlc32MosiPin = 13;
+    constexpr pinnum_t Dlc32CsPin   = 15;
+
+    SPIClass dlc32Spi(HSPI);
+    uint8_t  dlc32Drive       = 0xff;
+    uint32_t dlc32FrequencyHz = 0;
+    bool     dlc32BusStarted  = false;
+}  // namespace
+
+const char* base_path = "/sd";
+
+bool sd_init_slot(uint32_t freq_hz, pinnum_t cs_pin, pinnum_t cd_pin, pinnum_t wp_pin) {
+    (void)cd_pin;
+    (void)wp_pin;
+
+    if (cs_pin != Dlc32CsPin) {
+        log_error("DLC32 Arduino SD backend requires CS gpio.15");
+        return false;
+    }
+
+    // FluidNC's generic SPIBus initialized ESP-IDF's spi_master driver just
+    // before SDCard::init().  Arduino-ESP32's proven SD implementation drives
+    // the same HSPI peripheral directly, so first release the unused IDF bus.
+    esp_err_t err = spi_bus_free(HSPI_HOST);
+    if (err != ESP_OK) {
+        log_error("DLC32 SD could not release IDF HSPI bus code " << to_hex(err));
+        return false;
+    }
+
+    dlc32Spi.begin(Dlc32SckPin, Dlc32MisoPin, Dlc32MosiPin, Dlc32CsPin);
+    dlc32FrequencyHz = freq_hz;
+    dlc32BusStarted  = true;
+    log_info("SD backend Arduino-ESP32 DLC32 SCK:gpio.14 MOSI:gpio.13 MISO:gpio.12 CS:gpio.15");
+    return true;
+}
+
+std::error_code sd_mount(uint32_t max_files) {
+    if (!dlc32BusStarted || dlc32Drive != 0xff) {
+        return esp_error::make_error_code(ESP_ERR_INVALID_STATE);
+    }
+
+    dlc32Drive = sdcard_init(Dlc32CsPin, &dlc32Spi, dlc32FrequencyHz);
+    if (dlc32Drive == 0xff) {
+        return esp_error::make_error_code(ESP_FAIL);
+    }
+
+    if (!sdcard_mount(dlc32Drive, base_path, max_files, false)) {
+        sdcard_uninit(dlc32Drive);
+        dlc32Drive = 0xff;
+        return esp_error::make_error_code(ESP_FAIL);
+    }
+    return {};
+}
+
+void sd_unmount() {
+    if (dlc32Drive == 0xff) {
+        return;
+    }
+    sdcard_unmount(dlc32Drive);
+    sdcard_uninit(dlc32Drive);
+    dlc32Drive = 0xff;
+}
+
+void sd_deinit_slot() {
+    sd_unmount();
+    if (dlc32BusStarted) {
+        dlc32Spi.end();
+        dlc32BusStarted = false;
+    }
+}
+
+#else
 
 // NOTE: SDSPI_HOST_DEFAULT is incomplete and will give a warning
 #pragma GCC diagnostic push
@@ -204,3 +288,5 @@ void sd_deinit_slot() {
     //deinitialize the bus after all devices are removed
     //    spi_bus_free(HSPI_HOST);
 }
+
+#endif  // FLUIDNC_DLC32_ARDUINO_SD_BACKEND
