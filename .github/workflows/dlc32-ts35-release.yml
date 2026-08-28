@@ -1,0 +1,605 @@
+name: DLC32 + TS35 build
+
+# Rebuilds this fork's DLC32/TS35 firmware whenever bdring/FluidNC publishes a
+# new stable release, so the download here does not quietly rot behind upstream.
+#
+# Each run starts from the upstream release tag, cherry-picks the patch branches
+# in PATCH_BRANCHES on top, builds firmware + filesystem, and publishes the whole
+# flashable set as a release, together with a manifest.json in the format the
+# FluidNC WebInstaller (breiler/fluid-installer) consumes.
+#
+# It rebuilds when EITHER the upstream tag or a patch branch changes: the patch
+# set is recorded in the release body as "patch-set: ..." and compared next run.
+# Waiting for upstream (releases are months apart) to pick up a display fix is
+# not acceptable.
+#
+# When a patch stops applying or the build breaks, it opens ONE issue here per
+# upstream tag. That issue is the only thing that asks for attention, and a later
+# successful build closes it.
+#
+# NOTE - two GitHub behaviours a fork has to live with, both documented:
+#   * "When a public repository is forked, scheduled workflows are disabled by
+#     default." They must be enabled once, by hand, from the Actions tab. Nothing
+#     in this file can do that; if the daily run never appears, that is why.
+#   * "In a public repository, scheduled workflows are automatically disabled
+#     when no repository activity has occurred in 60 days." Upstream releases
+#     every few months, so a fork that only builds on upstream releases WILL be
+#     switched off before its next build. The keepalive job below exists purely
+#     to keep the 60-day clock from running out.
+
+on:
+  schedule:
+    # Daily upstream check. Almost always a no-op that exits in seconds at the
+    # "already built" comparison in the check job.
+    - cron: "17 7 * * *"
+    # Monthly keep-alive. Kept well inside the 60-day window so a couple of
+    # missed runs (GitHub drops scheduled runs under load) are still harmless.
+    - cron: "41 5 3 * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag to build (blank = latest stable release)"
+        required: false
+        default: ""
+      rebuild:
+        description: "Rebuild this tag even if it is already published (replaces the existing release)"
+        type: boolean
+        default: false
+
+# One build at a time: two runs would fight over the build/<tag> branch and over
+# the delete-then-create of the release.
+concurrency:
+  group: dlc32-ts35-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM: bdring/FluidNC
+  # Patch branches cherry-picked onto the upstream tag, in order. Add the SD
+  # backend branch here if it ever needs to ship in the same binary.
+  PATCH_BRANCHES: feat/ts35-display-module
+  # Only the esp32 "wifi" env is published: this fork exists for one board.
+  PIO_ENV: wifi
+
+jobs:
+  check:
+    # The monthly keep-alive run must not start a build. Job-level `if` cannot
+    # read `env`, so the cron string is repeated literally here and in keepalive.
+    if: github.event.schedule != '41 5 3 * *'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+      patch_sha: ${{ steps.pick.outputs.patch_sha }}
+      release: ${{ steps.pick.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Needed only to resolve the patch branch heads.
+          fetch-depth: 0
+
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.ref }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${WANTED:-}" ]; then
+            tag="$WANTED"
+          else
+            # Stable only. `gh release view` with no tag returns the release
+            # marked Latest, which excludes pre-releases -- and a pre-release is
+            # not what someone installing a display build wants to land on.
+            tag=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::could not determine an upstream tag"
+            exit 1
+          fi
+          # Fail here, with a readable message, rather than three minutes into a
+          # build when the fetch of a mistyped tag comes back empty.
+          if ! gh api "repos/$UPSTREAM/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::$UPSTREAM has no tag $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          rel="dlc32-ts35-$tag"
+          echo "release=$rel" >> "$GITHUB_OUTPUT"
+
+          # The binaries depend on the patch branches as much as on the upstream
+          # tag, so the identity of a build is (tag, patch set). The branch name
+          # is part of the key too: adding or renaming a patch branch changes
+          # what gets compiled just as much as a new commit on one does.
+          patch_sha=""
+          for branch in $PATCH_BRANCHES; do
+            if ! sha=$(git rev-parse --short=8 "refs/remotes/origin/$branch" 2>/dev/null); then
+              echo "::error::patch branch $branch does not exist in this repository"
+              exit 1
+            fi
+            patch_sha="${patch_sha:+$patch_sha+}$branch@$sha"
+          done
+          echo "patch_sha=$patch_sha" >> "$GITHUB_OUTPUT"
+
+          body=""
+          if gh release view "$rel" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            body=$(gh release view "$rel" --repo "$GITHUB_REPOSITORY" --json body -q .body)
+          fi
+
+          if [ "${REBUILD:-false}" = "true" ]; then
+            # A manual rebuild really does rebuild: the publish step deletes the
+            # existing release and its tag before creating the new one, so this
+            # cannot end in a 422 already_exists.
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "Manual rebuild of $tag requested; the existing release will be replaced."
+          elif [ -z "$body" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "No release yet for $tag; building."
+          elif printf '%s' "$body" | grep -qF "patch-set: $patch_sha"; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "$tag is already built from patch set $patch_sha; nothing to do."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "Patch set changed to $patch_sha; rebuilding $tag."
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      REL: ${{ needs.check.outputs.release }}
+      PATCH_SHA: ${{ needs.check.outputs.patch_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # git-version.py walks the history, and the patch branches have to be
+          # reachable, so a shallow clone will not do.
+          fetch-depth: 0
+
+      - name: Stash this fork's own tooling outside the work tree
+        run: |
+          set -euo pipefail
+          # The next step checks out upstream's tree, which deletes every file
+          # that exists only on this fork -- make-manifest.py included. Copy it
+          # somewhere the checkout cannot touch before that happens.
+          cp .github/scripts/make-manifest.py "$RUNNER_TEMP/make-manifest.py"
+
+      - name: Stack the patches onto ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+
+          # Fetch the tag under its OWN name. Renaming it (refs/tags/upstream-$TAG
+          # or similar) poisons the firmware version string: platformio.ini runs
+          # git-version.py, which does `git describe --tags --abbrev=0` and then
+          # grbl_version = tag.replace('v','').rpartition('.')[0]. A renamed tag
+          # turns "4.0" into "upstream-4.0", and that string is what every sender
+          # reads out of the [VER:] report. The assertion further down is the
+          # backstop for exactly this.
+          git fetch --no-tags upstream "+refs/tags/$TAG:refs/tags/$TAG"
+          git fetch --no-tags upstream "+refs/heads/main:refs/remotes/upstream/main"
+
+          git checkout -B "build/$TAG" "refs/tags/$TAG"
+
+          for branch in $PATCH_BRANCHES; do
+            # Fork point against upstream, not against this fork's default
+            # branch: the fork's main carries README/workflow commits that must
+            # not be replayed onto the release build.
+            base=$(git merge-base upstream/main "refs/remotes/origin/$branch")
+            commits=$(git rev-list --reverse --no-merges "$base..refs/remotes/origin/$branch")
+            echo "Applying $branch: $(echo "$commits" | wc -w) commit(s)"
+            for sha in $commits; do
+              if ! git cherry-pick -x "$sha"; then
+                git cherry-pick --abort || true
+                echo "::error::$branch no longer applies onto $TAG"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Read the flash offsets out of the source tree
+        id: offsets
+        run: |
+          set -euo pipefail
+          # Every offset published in the manifest and in the release notes is
+          # read from the tree that is being built, never typed in here. If
+          # upstream repartitions the flash, this step follows it or fails.
+
+          # 1. Which partition table the esp32 envs use, per platformio.ini.
+          csv=$(sed -n 's/^[[:space:]]*board_build\.partitions[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' platformio.ini | head -n1)
+          if [ -z "$csv" ] || [ ! -f "$csv" ]; then
+            echo "::error::could not resolve board_build.partitions from platformio.ini (got '$csv')"
+            exit 1
+          fi
+          echo "partition table: $csv"
+
+          csv_offset() {
+            awk -F',' -v want="$1" '
+              /^[[:space:]]*#/ { next }
+              { name=$1; off=$4; gsub(/[[:space:]]/,"",name); gsub(/[[:space:]]/,"",off);
+                if (name == want) { print tolower(off); exit } }' "$csv"
+          }
+          # The data partition is still named "spiffs" in the CSV; the image
+          # written into it is littlefs (board_build.filesystem = littlefs).
+          otadata_off=$(csv_offset otadata)
+          app0_off=$(csv_offset app0)
+          fs_off_csv=$(csv_offset spiffs)
+
+          # 2. The offsets esptool is actually called with, per the official
+          #    install scripts. bootloader and partition-table offsets are not
+          #    in the CSV -- they are fixed by the ESP32 boot ROM -- so they come
+          #    from the scripts that upstream ships and tests.
+          script_offset() {
+            sed -n "s/^[[:space:]]*$2=\"\(0x[0-9a-fA-F]*\)[[:space:]].*/\1/p" "$1" | head -n1 | tr 'A-F' 'a-f'
+          }
+          bootloader_off=$(script_offset install_scripts/posix/install-wifi.sh Bootloader)
+          partitions_off=$(script_offset install_scripts/posix/tools.sh Partitions)
+          bootapp_off=$(script_offset install_scripts/posix/tools.sh Bootapp)
+          firmware_off=$(script_offset install_scripts/posix/tools.sh Firmware)
+          fs_off=$(script_offset install_scripts/posix/install-fs.sh LocalFS)
+
+          for pair in "bootloader:$bootloader_off" "partitions:$partitions_off" \
+                      "bootapp:$bootapp_off" "firmware:$firmware_off" "filesystem:$fs_off" \
+                      "otadata(csv):$otadata_off" "app0(csv):$app0_off" "spiffs(csv):$fs_off_csv"; do
+            if [ -z "${pair#*:}" ]; then
+              echo "::error::could not read the ${pair%%:*} offset out of the source tree"
+              exit 1
+            fi
+          done
+
+          # 3. The two sources have to agree. If they ever disagree, one of them
+          #    moved and shipping either value would brick a fresh install.
+          if [ "$bootapp_off" != "$otadata_off" ] || \
+             [ "$firmware_off" != "$app0_off" ] || \
+             [ "$fs_off" != "$fs_off_csv" ]; then
+            echo "::error::install scripts and $csv disagree: bootapp=$bootapp_off/otadata=$otadata_off firmware=$firmware_off/app0=$app0_off fs=$fs_off/spiffs=$fs_off_csv"
+            exit 1
+          fi
+
+          {
+            echo "bootloader=$bootloader_off"
+            echo "partitions=$partitions_off"
+            echo "bootapp=$bootapp_off"
+            echo "firmware=$firmware_off"
+            echo "filesystem=$fs_off"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          # Keyed on the files that decide which toolchain and packages get
+          # downloaded, so a toolchain bump upstream does not restore a stale
+          # package tree; restore-keys still gives a warm start on a miss.
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'requirements.txt') }}
+          restore-keys: platformio-${{ runner.os }}-
+
+      - name: Build firmware (${{ env.PIO_ENV }})
+        run: pio run -e "$PIO_ENV"
+
+      - name: Build the littlefs image (${{ env.PIO_ENV }})
+        run: |
+          set -euo pipefail
+          # A fresh install needs the filesystem too: FluidNC/data holds
+          # index.html.gz (the WebUI) and the default config.yaml. Without this
+          # image a freshly erased board comes up with no web interface.
+          pio run -e "$PIO_ENV" -t buildfs
+
+      - name: Regenerate the config reference (build sanity check)
+        run: |
+          set -euo pipefail
+          # Same generator build-release.py runs; it exits non-zero when a
+          # @config annotation has drifted from its handler.item() call, which
+          # is a cheap signal that the patches landed on a tree they still fit.
+          python3 tools/build_config_docs.py --output "$RUNNER_TEMP/config_items.yaml"
+
+      - name: Check the version string that got compiled in
+        run: |
+          set -euo pipefail
+          cat FluidNC/src/version.cpp
+
+          # git-version.py: grbl_version = tag.replace('v','').rpartition('.')[0]
+          # so v4.0.5 -> "4.0". Anything else means `git describe` found the
+          # wrong tag (a renamed fetch, or a fork tag that became reachable),
+          # and every sender would report that string in [VER:].
+          expected="${TAG#v}"
+          expected="${expected%.*}"
+          if ! grep -q "grbl_version = \"$expected\";" FluidNC/src/version.cpp; then
+            echo "::error::compiled grbl_version is not \"$expected\" -- the wrong tag was described"
+            exit 1
+          fi
+          # git_info must start with the upstream tag; the "(build/<tag>-<sha>)"
+          # suffix is expected, since HEAD carries the cherry-picks.
+          if ! grep -q "git_info     = \"$TAG " FluidNC/src/version.cpp; then
+            echo "::error::compiled git_info does not start with $TAG"
+            exit 1
+          fi
+
+      - name: Collect the flashable set
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          build=".pio/build/$PIO_ENV"
+
+          for f in bootloader.bin partitions.bin firmware.bin littlefs.bin; do
+            cp "$build/$f" "out/$f"
+          done
+
+          # boot_app0.bin is NOT in the FluidNC repo. It is the initial contents
+          # of the otadata partition and ships inside the PlatformIO Arduino
+          # framework package; build-release.py copies it from the same place.
+          pkgroot="${PLATFORMIO_CORE_DIR:-$HOME/.platformio}/packages"
+          bootapp=$(find "$pkgroot" -path '*framework-arduinoespressif32*/tools/partitions/boot_app0.bin' | sort | head -n1)
+          if [ -z "$bootapp" ]; then
+            echo "::error::boot_app0.bin not found under $pkgroot -- the framework package layout changed"
+            exit 1
+          fi
+          echo "boot_app0.bin from $bootapp"
+          cp "$bootapp" out/boot_app0.bin
+
+          # Shipped separately as well as inside littlefs.bin, so the WebUI can
+          # be restored by upload, without erasing the filesystem.
+          cp FluidNC/data/index.html.gz out/index.html.gz
+
+          ( cd out && sha256sum bootloader.bin partitions.bin boot_app0.bin firmware.bin littlefs.bin index.html.gz > SHA256SUMS )
+          ls -l out
+
+      - name: Write manifest.json for the WebInstaller
+        env:
+          BOOTLOADER_OFF: ${{ steps.offsets.outputs.bootloader }}
+          PARTITIONS_OFF: ${{ steps.offsets.outputs.partitions }}
+          BOOTAPP_OFF: ${{ steps.offsets.outputs.bootapp }}
+          FIRMWARE_OFF: ${{ steps.offsets.outputs.firmware }}
+          FILESYSTEM_OFF: ${{ steps.offsets.outputs.filesystem }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          # Release assets are a flat namespace, so the manifest paths are bare
+          # file names and manifest.json resolves them against its own directory
+          # -- the same relative-path rule fluid-installer uses upstream.
+          python3 "$RUNNER_TEMP/make-manifest.py" \
+            --dir out \
+            --output out/manifest.json \
+            --name "FluidNC (DLC32 + TS35)" \
+            --version "$REL" \
+            --upstream-version "$TAG" \
+            --source-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$sha" \
+            --release-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$REL" \
+            --bootloader-offset "$BOOTLOADER_OFF" \
+            --partitions-offset "$PARTITIONS_OFF" \
+            --bootapp-offset "$BOOTAPP_OFF" \
+            --firmware-offset "$FIRMWARE_OFF" \
+            --filesystem-offset "$FILESYSTEM_OFF" \
+            --webui index.html.gz
+          cat out/manifest.json
+
+      - name: Push the commit that was built
+        run: |
+          set -euo pipefail
+          # The release tag is created from this commit. Without pushing it
+          # first, `gh release create` would fall back to the default branch and
+          # the published sources would not be the ones that produced the
+          # published binaries.
+          git push -f origin "HEAD:refs/heads/build/$TAG"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+
+          # Placeholders instead of shell expansion: the notes are full of
+          # backticks and would otherwise be run as commands.
+          cat > notes.md <<'NOTES'
+          FluidNC `@TAG@` with touchscreen support for the MKS TS35-R on an MKS DLC32.
+
+          This is a community build. It is not an official FluidNC release and it is
+          not endorsed by the FluidNC project. **Please do not open issues about it
+          on bdring/FluidNC** -- report them at @REPOURL@/issues instead.
+
+          Built from upstream `@TAG@` with the patch branches cherry-picked on top.
+          Sources for this exact binary: branch `build/@TAG@`, commit `@SHA@`.
+
+          patch-set: @PATCHSET@
+
+          **Hardware scope.** MKS DLC32 V2.1 (ESP32-D0WD, 4 MB flash) with an MKS
+          TS35-R V2.0. Every build is compiled and its config reference regenerated;
+          bench verification happens on that combination only.
+
+          ### Installing
+
+          Already running FluidNC: upload `firmware.bin` through the web UI
+          (Update Firmware). Your config and files are left alone.
+
+          From USB with esptool, the same files and offsets the official FluidNC
+          installer uses:
+
+          | offset | file | needed for |
+          | --- | --- | --- |
+          | `@BOOTLOADER@` | bootloader.bin | fresh install |
+          | `@PARTITIONS@` | partitions.bin | fresh install |
+          | `@BOOTAPP@` | boot_app0.bin | fresh install |
+          | `@FIRMWARE@` | firmware.bin | fresh install and firmware update |
+          | `@FILESYSTEM@` | littlefs.bin | fresh install (contains the WebUI) |
+
+          `manifest.json` describes the same set for the FluidNC WebInstaller.
+          `index.html.gz` is the WebUI on its own, for uploading to `/localfs`
+          without erasing the filesystem.
+
+          Verify with `sha256sum -c SHA256SUMS`.
+          NOTES
+
+          sed -i \
+            -e "s|@TAG@|$TAG|g" \
+            -e "s|@SHA@|$sha|g" \
+            -e "s|@PATCHSET@|$PATCH_SHA|g" \
+            -e "s|@REPOURL@|$GITHUB_SERVER_URL/$GITHUB_REPOSITORY|g" \
+            -e "s|@BOOTLOADER@|${{ steps.offsets.outputs.bootloader }}|g" \
+            -e "s|@PARTITIONS@|${{ steps.offsets.outputs.partitions }}|g" \
+            -e "s|@BOOTAPP@|${{ steps.offsets.outputs.bootapp }}|g" \
+            -e "s|@FIRMWARE@|${{ steps.offsets.outputs.firmware }}|g" \
+            -e "s|@FILESYSTEM@|${{ steps.offsets.outputs.filesystem }}|g" \
+            notes.md
+
+          # Replace rather than update: an existing release keeps its old tag,
+          # which would point at the previous build's commit. Deleting first is
+          # also what makes a manual rebuild work instead of failing 422.
+          if gh release view "$REL" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Replacing the existing $REL release."
+            gh release delete "$REL" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            git push origin ":refs/tags/$REL" 2>/dev/null || true
+          fi
+
+          # The delete is not instantly consistent on GitHub's side, so give the
+          # create a couple of retries before calling the run a failure.
+          for attempt in 1 2 3; do
+            if gh release create "$REL" \
+                 out/bootloader.bin out/partitions.bin out/boot_app0.bin \
+                 out/firmware.bin out/littlefs.bin out/index.html.gz \
+                 out/manifest.json out/SHA256SUMS \
+                 --repo "$GITHUB_REPOSITORY" \
+                 --target "$sha" \
+                 --title "DLC32 + TS35 - FluidNC $TAG" \
+                 --notes-file notes.md; then
+              exit 0
+            fi
+            echo "release create failed (attempt $attempt), retrying"
+            sleep 10
+          done
+          echo "::error::could not publish $REL"
+          exit 1
+
+      - name: Close the failure issue for this tag, if one is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="DLC32/TS35 build failed for upstream $TAG"
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,title -q ".[] | select(.title == \"$title\") | .number" \
+          | while read -r n; do
+              gh issue close "$n" --repo "$GITHUB_REPOSITORY" \
+                --comment "Fixed: $REL published from patch set $PATCH_SHA."
+            done
+
+  report-failure:
+    needs: [check, build]
+    # Explicit per-job results, not `failure()` plus an output comparison: when
+    # the check job itself dies, needs.check.outputs.build is the empty string,
+    # `'' == 'true'` is false, and a condition written that way stays silent on
+    # the single most likely daily failure -- the upstream release lookup.
+    # `always()` is required, otherwise a failed dependency skips this job.
+    if: always() && (needs.check.result == 'failure' || needs.build.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open an issue so this does not fail silently
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          tag="${TAG:-unknown}"
+          title="DLC32/TS35 build failed for upstream $tag"
+
+          # One issue per tag, not one per day. Exact title match rather than
+          # `--search`, whose relevance ranking can miss or over-match.
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+                   --json title -q "[.[] | select(.title == \"$title\")] | length")
+          if [ "$open" != "0" ]; then
+            echo "Issue already open for $tag; the run log is linked from the existing one."
+            exit 0
+          fi
+
+          cat > body.md <<'BODY'
+          The automatic rebuild for upstream `@TAG@` did not finish.
+
+          Usual causes, in order of likelihood: a patch branch that no longer
+          applies onto the new upstream tag, a compile break against upstream
+          changes, or a failed lookup of the upstream release.
+
+          Run log: @RUN@
+
+          Nothing was published, so the newest release here is still the previous
+          one. This issue is closed automatically once a build for `@TAG@`
+          succeeds.
+          BODY
+          sed -i -e "s|@TAG@|$tag|g" -e "s|@RUN@|$RUN|g" body.md
+
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file body.md
+
+  keepalive:
+    # Second cron only. GitHub disables scheduled workflows in a public repo
+    # after 60 days with no repository activity, and this fork can easily go a
+    # whole quarter with nothing to build. One small commit a month resets that
+    # clock; there is no API for "keep my schedules on".
+    if: github.event.schedule == '41 5 3 * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp the keep-alive file
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # One file, rewritten in place: one commit per month, no churn of
+          # created-and-deleted files, and the file explains itself to whoever
+          # finds it in the history.
+          mkdir -p .github
+          cat > .github/keepalive.md <<'STAMP'
+          # Scheduled workflow keep-alive
+
+          GitHub disables scheduled workflows in a public repository after 60 days
+          with no repository activity. This fork rebuilds only when bdring/FluidNC
+          publishes a release, which is months apart, so without this file the
+          daily upstream check in .github/workflows/dlc32-ts35-release.yml would
+          be switched off long before it had anything to do.
+
+          The keepalive job in that workflow rewrites the date below once a month
+          and commits it. That commit is the repository activity. Nothing reads
+          this file.
+
+          Last run: @DATE@
+          STAMP
+          sed -i "s|@DATE@|$(date -u +%Y-%m-%d)|" .github/keepalive.md
+
+          if git diff --quiet -- .github/keepalive.md; then
+            echo "Stamp already current; nothing to commit."
+            exit 0
+          fi
+
+          git add .github/keepalive.md
+          git commit -m "keepalive: $(date -u +%Y-%m-%d) (keeps scheduled workflows enabled)"
+
+          # Rebase before pushing: the default branch may have moved since the
+          # checkout, and a rejected push would leave the clock unreset.
+          for attempt in 1 2 3; do
+            if git pull --rebase --quiet origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"; then
+              exit 0
+            fi
+            echo "push failed (attempt $attempt), retrying"
+            sleep 5
+          done
+          echo "::error::could not push the keep-alive commit"
+          exit 1
